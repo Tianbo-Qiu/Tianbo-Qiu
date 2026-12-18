@@ -1,6 +1,6 @@
 # How the profile widget works
 
-The profile README shows one image, **the daily code report**: lines added and removed today, total lines of code, the last 30 days, languages, and Claude Code token usage. A GitHub Action rebuilds it and commits it to this repo.
+The profile README shows one image, **the daily code report**: lines added and removed today, total lines of code, the last 30 days, languages, and token usage of Claude Code, Codex and agy. A GitHub Action rebuilds it and commits it to this repo.
 
 ```
    every 4h + 23:53 PT,                          daily on the laptop (launchd)
@@ -22,10 +22,11 @@ The profile README shows one image, **the daily code report**: lines added and r
 | Path | What it is |
 |---|---|
 | `collector/` | Go program that collects stats and renders the SVG |
-| `collector/tokenlog/` | Reads Claude Code logs and the `tokens.json` record |
+| `collector/tokenlog/` | Reads Claude Code and Codex logs, agy usage, and the `tokens.json` record |
 | `collector/cmd/report-tokens/` | Runs on the laptop; uploads token totals ([README](../collector/cmd/report-tokens/README.md)) |
+| `collector/cmd/agy-otel-sink/` | Runs on the laptop; records agy's usage export |
 | `collector/fonts/` | Barlow Condensed subset inlined into the SVG (SIL OFL) |
-| `stats/tokens.json` | Token counts per day, written by `report-tokens` |
+| `stats/tokens.json` | Token counts per day, per tool and combined, written by `report-tokens` |
 | `assets/code-report.svg` | The widget |
 | `.github/workflows/code-stats.yml` | Runs the collector and commits the result |
 
@@ -35,7 +36,7 @@ The profile README shows one image, **the daily code report**: lines added and r
 - **Total**: lines of code now, the change since midnight, repos and all-time commits, and all recorded tokens.
 - **30 days**: one bar per day (lines added + removed), today in red, with the window's totals.
 - **Languages**: the three largest by lines, the rest folded into "Other" (named beside it).
-- **Tokens**: every recorded day, by type, with exact counts and shares. *Cache read* is earlier conversation re-read from the prompt cache on each turn, so it dominates; *cache write* is new context saved to the cache; *output* is Claude's replies and tool calls, thinking included; *input* is uncached prompt text.
+- **Tokens**: every recorded day, by type, with exact counts and shares. *Cache read* is earlier conversation re-read from the prompt cache on each turn, so it dominates; *cache write* is new context saved to the cache; *output* is the models' replies and tool calls, thinking included; *input* is uncached prompt text.
 
 No repo names appear on the card, and the collector saves nothing per repo: every number is recomputed from git on each run, and the only file it writes is the card.
 
@@ -46,7 +47,7 @@ No repo names appear on the card, and the collector saves nothing per repo: ever
 - **Lines** come from `git log --numstat`, only for files in a known language (`collector/lang.go`). Lockfiles (`go.sum`, `package-lock.json`, …), `vendor/`, `node_modules/`, `dist/` and generated files (`*.pb.go`, `*_gen.go`, `*.min.js`) are ignored.
 - **LOC** = non-blank lines in tracked files on the default branch, using the same language and exclusion rules.
 - **`↑ N TODAY`** under the total = LOC now minus LOC as the default branch stood at midnight (its last commit before then, by commit date). Because it's counted from git each time, a repo just added to the list contributes only today's change.
-- **Tokens** come from Claude Code's session logs on the laptop, one count per API response (de-duplicated by request ID). See the [report-tokens README](../collector/cmd/report-tokens/README.md).
+- **Tokens** come from the laptop, one count per model response: Claude Code's and Codex's session logs, and agy's OpenTelemetry export. See the [report-tokens README](../collector/cmd/report-tokens/README.md).
 
 ## Schedule
 

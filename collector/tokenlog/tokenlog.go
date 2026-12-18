@@ -1,5 +1,5 @@
-// Package tokenlog totals Claude Code token usage per day and keeps the
-// running record in stats/tokens.json.
+// Package tokenlog totals AI coding-agent token usage per day (Claude Code,
+// Codex and agy) and keeps the running record in stats/tokens.json.
 //
 // Claude Code writes one JSONL log per session under ~/.claude/projects. Each
 // API response appears as an "assistant" line carrying a usage object, and a
@@ -16,6 +16,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -40,14 +41,25 @@ func (c *Counts) add(o Counts) {
 	c.CacheRead += o.CacheRead
 }
 
+// Tool names used as keys in File.Tools.
+const (
+	Claude = "claude"
+	Codex  = "codex"
+	Agy    = "agy"
+)
+
 // File is the stats/tokens.json record: token counts per day (YYYY-MM-DD in
-// the widget's timezone).
+// the widget's timezone). Tools holds each tool's own days; Days is their sum,
+// which is what the widget reads. Each tool keeps its own record so that one
+// tool's deleted logs can't lower another's numbers.
 type File struct {
-	UpdatedAt time.Time         `json:"updated_at"`
-	Days      map[string]Counts `json:"days"`
+	UpdatedAt time.Time                    `json:"updated_at"`
+	Days      map[string]Counts            `json:"days"`
+	Tools     map[string]map[string]Counts `json:"tools,omitempty"`
 }
 
-// Parse decodes a tokens.json document.
+// Parse decodes a tokens.json document. A file written before per-tool
+// records existed held only Claude Code's days, so they become Claude's.
 func Parse(data []byte) (*File, error) {
 	var f File
 	if err := json.Unmarshal(data, &f); err != nil {
@@ -55,6 +67,12 @@ func Parse(data []byte) (*File, error) {
 	}
 	if f.Days == nil {
 		f.Days = map[string]Counts{}
+	}
+	if f.Tools == nil {
+		f.Tools = map[string]map[string]Counts{}
+		if len(f.Days) > 0 {
+			f.Tools[Claude] = maps.Clone(f.Days)
+		}
 	}
 	return &f, nil
 }
@@ -80,24 +98,44 @@ func (f *File) Marshal() ([]byte, error) {
 	return append(data, '\n'), nil
 }
 
-// Merge folds freshly scanned day counts into f and reports whether anything
-// changed. A day takes the fresh counts unless they total less than what is
-// recorded: logs only grow, so a smaller total means some of that day's logs
-// were deleted and the recorded numbers are the better ones.
-func (f *File) Merge(fresh map[string]Counts) bool {
-	if f.Days == nil {
-		f.Days = map[string]Counts{}
+// Merge folds one tool's freshly scanned day counts into f and reports whether
+// anything changed. A day takes the fresh counts unless they total less than
+// what is recorded for that tool: logs only grow, so a smaller total means some
+// of that day's logs were deleted and the recorded numbers are the better ones.
+func (f *File) Merge(tool string, fresh map[string]Counts) bool {
+	if f.Tools == nil {
+		f.Tools = map[string]map[string]Counts{}
+	}
+	days := f.Tools[tool]
+	if days == nil {
+		days = map[string]Counts{}
+		f.Tools[tool] = days
 	}
 	changed := false
 	for day, c := range fresh {
-		old, ok := f.Days[day]
+		old, ok := days[day]
 		if ok && (c == old || c.Total() < old.Total()) {
 			continue
 		}
-		f.Days[day] = c
+		days[day] = c
 		changed = true
 	}
+	if changed {
+		f.sumDays()
+	}
 	return changed
+}
+
+// sumDays rebuilds Days as the sum of every tool's days.
+func (f *File) sumDays() {
+	f.Days = map[string]Counts{}
+	for _, days := range f.Tools {
+		for day, c := range days {
+			sum := f.Days[day]
+			sum.add(c)
+			f.Days[day] = sum
+		}
+	}
 }
 
 // Total sums every recorded day.
@@ -143,8 +181,8 @@ type request struct {
 	counts Counts
 }
 
-// Scan reads every *.jsonl file under root (subagent logs included) and
-// returns token counts per day in loc. Each request is counted once; when its
+// Scan reads every Claude Code *.jsonl file under root (subagent logs
+// included) and returns token counts per day in loc. Each request is counted once; when its
 // lines disagree, the largest value of each field wins.
 func Scan(root string, loc *time.Location) (map[string]Counts, error) {
 	reqs := map[string]request{}

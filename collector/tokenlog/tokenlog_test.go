@@ -43,11 +43,11 @@ not json
 }
 
 func TestMergeKeepsLargerTotals(t *testing.T) {
-	f := &File{Days: map[string]Counts{
-		"2026-10-01": {Output: 500, CacheRead: 5000}, // logs since deleted
-		"2026-11-26": {Output: 10},
-	}}
-	changed := f.Merge(map[string]Counts{
+	f, err := Parse([]byte(`{"days":{"2026-10-01":{"output":500,"cache_read":5000},"2026-11-26":{"output":10}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := f.Merge(Claude, map[string]Counts{
 		"2026-10-01": {Output: 20},   // partial: some logs gone
 		"2026-11-26": {Output: 40},   // grew
 		"2026-11-27": {CacheRead: 9}, // new day
@@ -67,8 +67,26 @@ func TestMergeKeepsLargerTotals(t *testing.T) {
 	if f.Since() != "2026-10-01" {
 		t.Errorf("Since = %q", f.Since())
 	}
-	if f.Merge(map[string]Counts{"2026-11-26": {Output: 40}}) {
+	if f.Merge(Claude, map[string]Counts{"2026-11-26": {Output: 40}}) {
 		t.Error("identical counts reported as a change")
+	}
+}
+
+func TestToolsKeepSeparateRecords(t *testing.T) {
+	// A file from before per-tool records: its days were all Claude's.
+	f, err := Parse([]byte(`{"days":{"2026-12-01":{"output":100}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Merge(Codex, map[string]Counts{"2026-12-01": {Output: 7}})
+	// Claude's logs for that day are gone; its record must not drop, and
+	// the smaller scan must not touch Codex's.
+	f.Merge(Claude, map[string]Counts{"2026-12-01": {Output: 1}})
+	if got := f.Days["2026-12-01"].Output; got != 107 {
+		t.Errorf("combined output = %d, want 107", got)
+	}
+	if got := f.Tools[Codex]["2026-12-01"].Output; got != 7 {
+		t.Errorf("codex output = %d, want 7", got)
 	}
 }
 
