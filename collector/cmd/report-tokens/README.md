@@ -1,8 +1,9 @@
+> Legacy uploader for the 2026 series. The current widget uses [local activity snapshots](../../../docs/how-it-works.md#refresh-agent-activity-locally). Running this old command can still write to GitHub.
+
 # report-tokens
 
 Totals token usage per day for three coding agents on this machine and writes
-it to `stats/tokens.json` in the profile repo, which triggers the widget to
-re-render.
+it to `stats/tokens.json` in the profile repo.
 
 | Tool | Source | Each response counted once by |
 |---|---|---|

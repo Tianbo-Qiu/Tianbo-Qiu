@@ -16,9 +16,10 @@ import (
 )
 
 type commit struct {
-	at       time.Time // author date
-	add, del int       // counted lines only (see excluded/languageOf)
-	paths    []string  // counted files the commit touched
+	at       time.Time      // author date
+	add, del int            // counted lines only (see excluded/identify)
+	byLang   map[string]int // additions by file type
+	paths    []string       // counted files the commit touched
 }
 
 // tokenEnv names the variable holding a GitHub token for private repos.
@@ -57,70 +58,133 @@ func cloneRepo(workDir, repo string) (string, error) {
 	return dir, nil
 }
 
-// readCommits returns every non-merge, non-bot commit on the default branch,
-// with additions/deletions limited to files we count as code. Other branches
-// are skipped: they hold unmerged work or build output (e.g. gh-pages).
-func readCommits(dir string) ([]commit, error) {
-	out, err := runGit(dir, "log", "HEAD", "--no-merges",
-		"--numstat", "--format=%x00%at%x09%an")
+// readCommits uses the same first-parent snapshot as the line count. Once
+// reachable, non-merge commits (including merged branches) use author dates.
+func readCommits(dir, rev string) ([]commit, error) {
+	if rev == "" {
+		return nil, nil
+	}
+	// With -z, names are literal, even when they include tabs, arrows or
+	// newlines. Raw entries provide the modes and blob IDs missing in numstat.
+	out, err := runGit(dir, "log", "--no-merges", "--no-ext-diff", "--no-textconv",
+		"--find-renames", "--raw", "--no-abbrev", "--numstat", "-z", "--format=@%at%x09%an", rev, "--")
 	if err != nil {
 		return nil, err
 	}
 
+	type edit struct {
+		index, add, del int
+		name, lang, oid string
+	}
 	var commits []commit
-	cur := -1
-	for _, line := range strings.Split(out, "\n") {
-		if rest, ok := strings.CutPrefix(line, "\x00"); ok {
-			cur = -1
-			at, author, _ := strings.Cut(rest, "\t")
+	var edits []edit
+	var objects []string
+	inspect := map[string]bool{}
+	// Git writes the raw section before the stats for each commit.
+	type file struct{ mode, oid string }
+	files := map[string]file{}
+	idx := -1
+	fields := strings.Split(out, "\x00")
+	for i := 0; i < len(fields); i++ {
+		record := strings.TrimPrefix(fields[i], "\n")
+		if record == "" {
+			continue
+		}
+		if header, ok := strings.CutPrefix(record, "@"); ok {
+			clear(files)
+			idx = -1
+			at, author, ok := strings.Cut(header, "\t")
+			sec, err := strconv.ParseInt(at, 10, 64)
+			if !ok || err != nil {
+				return nil, fmt.Errorf("invalid Git commit header")
+			}
 			if strings.HasSuffix(author, "[bot]") {
 				continue
 			}
-			sec, err := strconv.ParseInt(at, 10, 64)
-			if err != nil {
-				return nil, fmt.Errorf("parse author date %q: %w", at, err)
-			}
+			idx = len(commits)
 			commits = append(commits, commit{at: time.Unix(sec, 0)})
-			cur = len(commits) - 1
 			continue
 		}
-		if cur < 0 {
+		if record[0] == ':' {
+			meta := strings.Fields(record[1:])
+			if len(meta) != 5 {
+				return nil, fmt.Errorf("invalid Git raw entry")
+			}
+			i++
+			if strings.HasPrefix(meta[4], "R") {
+				i++
+			}
+			if i >= len(fields) {
+				return nil, fmt.Errorf("missing Git path")
+			}
+			f := file{meta[1], meta[3]}
+			if meta[4] == "D" {
+				f = file{meta[0], meta[2]}
+			}
+			files[fields[i]] = f
 			continue
 		}
-		parts := strings.SplitN(line, "\t", 3)
+		parts := strings.SplitN(record, "\t", 3)
 		if len(parts) != 3 {
+			return nil, fmt.Errorf("invalid Git numstat entry")
+		}
+		name := parts[2]
+		if name == "" {
+			// Rename: the following two records hold the old and new names.
+			i += 2
+			if i >= len(fields) {
+				return nil, fmt.Errorf("truncated Git rename")
+			}
+			name = fields[i]
+		}
+		if idx < 0 || parts[0] == "-" {
 			continue
 		}
-		add, errA := strconv.Atoi(parts[0])
-		del, errD := strconv.Atoi(parts[1])
-		if errA != nil || errD != nil { // "-" marks a binary file
+		f, ok := files[name]
+		if !ok {
+			return nil, fmt.Errorf("missing Git mode for a changed path")
+		}
+		lang := identify(name).name
+		if !regular(f.mode) || excluded(name) || lang == "" {
 			continue
 		}
-		path := numstatPath(parts[2])
-		if excluded(path) || languageOf(path) == "" {
+		add, aErr := strconv.Atoi(parts[0])
+		del, dErr := strconv.Atoi(parts[1])
+		if aErr != nil || dErr != nil {
+			return nil, fmt.Errorf("invalid Git line counts")
+		}
+		if lang == "Go" && !inspect[f.oid] {
+			inspect[f.oid] = true
+			objects = append(objects, f.oid)
+		}
+		edits = append(edits, edit{idx, add, del, name, lang, f.oid})
+	}
+	generated := map[string]bool{}
+	err = readBlobs(dir, objects, func(i int, data []byte) {
+		if generatedGo(data) {
+			generated[objects[i]] = true
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range edits {
+		if e.lang == "Go" && generated[e.oid] {
 			continue
 		}
-		commits[cur].add += add
-		commits[cur].del += del
-		commits[cur].paths = append(commits[cur].paths, path)
+		c := &commits[e.index]
+		c.add += e.add
+		c.del += e.del
+		c.paths = append(c.paths, e.name)
+		if c.byLang == nil {
+			c.byLang = make(map[string]int)
+		}
+		c.byLang[e.lang] += e.add
 	}
 	return commits, nil
 }
 
-// numstatPath resolves rename notation ("a/{old => new}.go", "old => new")
-// to the new path.
-func numstatPath(p string) string {
-	open, close := strings.Index(p, "{"), strings.Index(p, "}")
-	if open >= 0 && close > open {
-		if _, newPart, ok := strings.Cut(p[open+1:close], " => "); ok {
-			return strings.ReplaceAll(p[:open]+newPart+p[close+1:], "//", "/")
-		}
-	}
-	if _, newPath, ok := strings.Cut(p, " => "); ok {
-		return newPath
-	}
-	return p
-}
+func regular(mode string) bool { return mode == "100644" || mode == "100755" }
 
 // revAt returns the default branch's commit as of t (the last commit on its
 // first-parent line committed at or before t), or "" if there was none yet.
@@ -129,37 +193,63 @@ func revAt(dir string, t time.Time) (string, error) {
 	return strings.TrimSpace(out), err
 }
 
-// countLines counts non-blank lines per language in the files tracked at rev,
+type treeCounts struct {
+	langs    map[string]int
+	purposes breakdown
+}
+
+// countLines counts non-blank lines by type and purpose in the files tracked at rev,
 // read from git's object store so any past commit can be counted. An empty
 // rev counts nothing.
-func countLines(dir, rev string) (map[string]int, error) {
-	langs := map[string]int{}
+func countLines(dir, rev string) (treeCounts, error) {
+	counts := treeCounts{langs: map[string]int{}}
 	if rev == "" {
-		return langs, nil
+		return counts, nil
 	}
 	out, err := runGit(dir, "ls-tree", "-r", "-z", rev)
 	if err != nil {
-		return nil, err
+		return counts, err
 	}
 
 	// Each entry is "<mode> <type> <object>\t<path>". Only regular files count:
 	// symlinks (120000) and submodules (160000) are skipped.
-	var objects, fileLangs []string
+	var objects []string
+	type file struct {
+		lang    string
+		purpose purpose
+	}
+	var files []file
 	for _, entry := range strings.Split(out, "\x00") {
 		meta, path, ok := strings.Cut(entry, "\t")
 		f := strings.Fields(meta)
-		if !ok || len(f) != 3 || (f[0] != "100644" && f[0] != "100755") || excluded(path) {
+		if !ok || len(f) != 3 || !regular(f[0]) || excluded(path) {
 			continue
 		}
-		if lang := languageOf(path); lang != "" {
+		if ft := identify(path); ft.name != "" {
 			objects = append(objects, f[2])
-			fileLangs = append(fileLangs, lang)
+			files = append(files, file{ft.name, ft.purpose(path)})
 		}
 	}
-	if len(objects) == 0 {
-		return langs, nil
-	}
+	err = readBlobs(dir, objects, func(i int, data []byte) {
+		f := files[i]
+		if bytes.IndexByte(data, 0) >= 0 || (f.lang == "Go" && generatedGo(data)) {
+			return
+		}
+		for line := range bytes.SplitSeq(data, []byte("\n")) {
+			if len(bytes.TrimSpace(line)) > 0 {
+				counts.langs[f.lang]++
+				counts.purposes[f.purpose]++
+			}
+		}
+	})
+	return counts, err
+}
 
+// readBlobs reads blobs in order, using one Git process for the batch.
+func readBlobs(dir string, objects []string, visit func(int, []byte)) error {
+	if len(objects) == 0 {
+		return nil
+	}
 	cmd := exec.Command("git", "cat-file", "--batch")
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(strings.Join(objects, "\n") + "\n")
@@ -167,44 +257,43 @@ func countLines(dir, rev string) (map[string]int, error) {
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return err
 	}
+	// Reap the subprocess even on a truncated or malformed batch.
+	defer func() {
+		if cmd.ProcessState == nil {
+			stdout.Close()
+			cmd.Wait()
+		}
+	}()
 	r := bufio.NewReader(stdout)
-	for _, lang := range fileLangs {
+	for i := range objects {
 		// "<object> blob <size>\n<content>\n"
 		header, err := r.ReadString('\n')
 		if err != nil {
-			return nil, fmt.Errorf("git cat-file: %w: %s", err, strings.TrimSpace(stderr.String()))
+			return fmt.Errorf("git cat-file: %w", err)
 		}
 		f := strings.Fields(header)
 		if len(f) != 3 || f[1] != "blob" {
-			return nil, fmt.Errorf("git cat-file: unexpected header %q", header)
+			return fmt.Errorf("git cat-file: unexpected header %q", header)
 		}
 		size, err := strconv.Atoi(f[2])
 		if err != nil {
-			return nil, fmt.Errorf("git cat-file: bad size in %q", header)
+			return fmt.Errorf("git cat-file: bad size in %q", header)
 		}
 		data := make([]byte, size+1) // content plus the trailing newline
 		if _, err := io.ReadFull(r, data); err != nil {
-			return nil, fmt.Errorf("git cat-file: %w", err)
+			return fmt.Errorf("git cat-file: %w", err)
 		}
-		data = data[:size]
-		if bytes.IndexByte(data, 0) >= 0 { // binary
-			continue
-		}
-		for _, l := range bytes.Split(data, []byte("\n")) {
-			if len(bytes.TrimSpace(l)) > 0 {
-				langs[lang]++
-			}
-		}
+		visit(i, data[:size])
 	}
 	if err := cmd.Wait(); err != nil {
-		return nil, fmt.Errorf("git cat-file: %w: %s", err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("git cat-file: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
-	return langs, nil
+	return nil
 }
 
 func runGit(dir string, args ...string) (string, error) {

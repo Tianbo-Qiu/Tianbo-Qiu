@@ -1,59 +1,85 @@
 # How the profile widget works
 
-The profile README shows one image, **the daily code report**: lines added and removed today, total lines of code, the last 30 days, languages, and token usage of Claude Code, Codex and agy. A GitHub Action rebuilds it and commits it to this repo.
+The profile README embeds `assets/code-report.svg`. GitHub Actions computes the code statistics from Git and reads the last published agent snapshot from `stats/activity.json`. The runner has no access to the laptop's session logs.
 
-```
-   every 4h + 23:53 PT,                          daily on the laptop (launchd)
-   and when tokens.json changes                              │
-              │                               collector/cmd/report-tokens
-   .github/workflows/code-stats.yml             ~/.claude/projects/*.jsonl
-              │                                  → tokens per day and type
-   collector/ (Go): clone $CODE_STATS_REPOS                  │
-     git log  → lines per day                      gh api: PUT stats/tokens.json
-     git ls-tree → LOC per language,                         │
-       now and at midnight                                   │
-     stats/tokens.json → tokens  ◄───────────────────────────┘
-              │
-   assets/code-report.svg → README.md
+## Refresh agent activity locally
+
+Run this from the repository root with Go and the SQLite CLI installed.
+
+```sh
+cd collector
+go run . -refresh-activity
 ```
 
-## Layout
+This reads Codex rollouts in `~/.codex/sessions` and all models in the OpenCode database at `~/.local/share/opencode/opencode.db`. It updates just the local daily snapshot and the activity panel in the existing SVG. The timestamp in the masthead belongs to the code snapshot. Refreshing activity does not clone repos, contact GitHub, upload files, or start a service. The snapshot contains calendar dates and six numbers per day. It leaves out prompts, tool arguments, paths, model names and identifiers.
 
-| Path | What it is |
+The series starts at midnight Pacific on January 1, 2027. The start date is fixed. `stats/tokens.json` and the old `report-tokens` and `agy-otel-sink` commands belong to the previous series. Neither command is required.
+
+| Figure | What counts |
 |---|---|
-| `collector/` | Go program that collects stats and renders the SVG |
-| `collector/tokenlog/` | Reads Claude Code and Codex logs, agy usage, and the `tokens.json` record |
-| `collector/cmd/report-tokens/` | Runs on the laptop; uploads token totals ([README](../collector/cmd/report-tokens/README.md)) |
-| `collector/cmd/agy-otel-sink/` | Runs on the laptop; records agy's usage export |
-| `collector/fonts/` | Barlow Condensed subset inlined into the SVG (SIL OFL) |
-| `stats/tokens.json` | Token counts per day, per tool and combined, written by `report-tokens` |
-| `assets/code-report.svg` | The widget |
-| `.github/workflows/code-stats.yml` | Runs the collector and commits the result |
+| Uncached input | Input tokens processed without a cache hit. This includes cache writes and excludes cache reads. Codex reports total input, so we subtract cached input. For OpenCode we add input and cache writes. |
+| Generated tokens | All reported output, including reasoning, replies, code and tool requests. Codex includes reasoning in output. OpenCode stores it separately, so the counter adds it once. |
+| Reasoning | The count and percentage of generated tokens reported as reasoning. Providers that omit this breakdown can make the percentage look lower. |
+| Tool calls | Codex function and custom tool requests, counted once per call ID. OpenCode tool parts that ran, including failures. A shell script is one call regardless of how many commands it runs. |
+| User turns | User-triggered root tasks in Codex and user messages in top-level OpenCode sessions. Child agents can add work without adding user turns. |
+| Agent time | Elapsed time across Codex tasks and completed OpenCode assistant and tool intervals. Concurrent intervals count once. The counter splits them at Pacific midnight and stores milliseconds. Time spent awaiting an approval inside a task can be included. |
+
+The counter uses Codex per-response usage records and ignores duplicate token summaries and automatic guardian reviews. An unfinished Codex turn contributes through its latest recorded response. The next refresh picks up later events. OpenCode uses recorded start times to assign counts to days. A missing source or a partial rescan that would lower a previously saved day stops the update. Days that have disappeared entirely from local logs retain their saved counts.
 
 ## What the card shows
 
-- **Today**: lines added and removed, commits and files touched today. Before today's first commit it shows the **last day with commits** instead, labelled `LAST ACTIVE · WED 26 NOV`. The token line is that day's total, once `report-tokens` has recorded it.
-- **Total**: lines of code now, the change since midnight, repos and all-time commits, and all recorded tokens.
-- **30 days**: one bar per day (lines added + removed), today in red, with the window's totals.
-- **Languages**: the three largest by lines, the rest folded into "Other" (named beside it).
-- **Tokens**: every recorded day, by type, with exact counts and shares. *Cache read* is earlier conversation re-read from the prompt cache on each turn, so it dominates; *cache write* is new context saved to the cache; *output* is the models' replies and tool calls, thinking included; *input* is uncached prompt text.
+- **Today** shows additions, deletions, commit count and distinct file paths. The note below identifies the file type with the most additions across the selected repos. Before today's first commit, the report switches to the last active date.
+- **Tracked lines** shows nonblank lines at the current default-branch snapshots, the change since midnight, repo count and all-time commit count.
+- **Last 30 days** covers today and the preceding 29 Pacific dates. Black shows additions and red shows deletions. Each stack scales to the busiest day, with a two-pixel minimum for days with edits. Pale ticks mark zero edits.
+- **Source, tests, docs and config & infra** split tracked lines by file purpose. Each file belongs to one category. These percentages and the file type percentages use the same total. Rounding can affect the sum.
+- **File types** shows each type’s share of tracked lines. When there are more than four, the table groups all but the largest three under Other.
+- **Agent activity** totals the six figures through the report date. The whole bar represents generated tokens. Blue shows reported reasoning and black shows the remaining output. The percentage divides total reasoning by total generated tokens across all days. A dash means there were no generated tokens.
 
-No repo names appear on the card, and the collector saves nothing per repo: every number is recomputed from git on each run, and the only file it writes is the card.
+The daily snapshot keeps `reasoning` and `other_output` separate so the renderer can calculate generated tokens without counting reasoning twice. The same data supports tool calls per turn, agent time per turn and uncached input per generated token. Calculate each ratio from the summed counts for the period.
 
 ## What counts
 
-- **Day** = midnight to now, `America/Los_Angeles`. Every run recomputes the whole day, so running more often never changes what a number means.
-- **Commits** on each repo's **default branch** only, by **author date**, excluding merge commits and authors ending in `[bot]`. Other branches are skipped because they hold unmerged work or build output (`gh-pages`). Work on a feature branch shows up once merged, on the day it was written.
-- **Lines** come from `git log --numstat`, only for files in a known language (`collector/lang.go`). Lockfiles (`go.sum`, `package-lock.json`, …), `vendor/`, `node_modules/`, `dist/` and generated files (`*.pb.go`, `*_gen.go`, `*.min.js`) are ignored.
-- **LOC** = non-blank lines in tracked files on the default branch, using the same language and exclusion rules.
-- **`↑ N TODAY`** under the total = LOC now minus LOC as the default branch stood at midnight (its last commit before then, by commit date). Because it's counted from git each time, a repo just added to the list contributes only today's change.
-- **Tokens** come from the laptop, one count per model response: Claude Code's and Codex's session logs, and agy's OpenTelemetry export. See the [report-tokens README](../collector/cmd/report-tokens/README.md).
+The reporting day begins at midnight in `America/Los_Angeles`. Git history measures editing activity. The file tree measures the size of the projects. Both include tests, comments, documentation and configuration.
+
+- **Commits** count non-merge commits reachable from each default-branch snapshot, except authors whose names end in `[bot]`. This includes collaborators and commits with no counted line changes. Each commit contributes to its author date. Work from an unmerged branch is absent until it reaches the default branch.
+- **Edits** use Git’s per-commit additions and deletions, including blank lines. Editing the same line twice can count twice. A path touched repeatedly in the same repo on the same day counts as one file. Detected renames use the destination path. Git reports the old path for deletions.
+- **Tracked lines** count nonblank lines in the selected snapshots. This includes changes from bots and merge resolutions that are present in the tree. The daily delta compares the latest first-parent commit at or before report time with the last one strictly before midnight. Git records commit times, so the collector cannot recover the exact push time.
+- **Scope** follows `collector/lang.go`. Only recognized regular text files count. The collector skips symlinks, submodules, listed lockfiles, vendored folders and generated suffixes. Go files with a standard generated-code header before the package clause are excluded even when their names look handwritten. Generated files without a recognized marker or filename may remain.
+
+### File types and purposes
+
+The Go collector uses a local lookup generated from [GitHub Linguist’s language definitions](https://github.com/github-linguist/linguist/blob/main/lib/linguist/languages.yml). Exact filenames such as `go.mod` take priority. The collector also recognizes common extensionless documents such as `README`. It then tries suffixes from longest to shortest, so `.blade.php` wins over `.php`. Each suffix uses its original case first and lowercase as a fallback. Unknown files are skipped.
+
+For shared extensions, `collector/linguist/generate.rb` specifies a few preferences such as Rust for `.rs` and Markdown for `.md`. Otherwise the primary extension wins, with alphabetical order breaking ties. Linguist groups are combined, so TSX contributes to TypeScript. The lookup uses filenames and extensions for both Git history and line totals. It omits content heuristics, shebang detection and `.gitattributes` language overrides. GitHub’s language bar measures bytes and has different inclusion rules.
+
+The first matching purpose in `collector/lang.go` wins.
+
+1. **Tests** include test and fixture directories such as `tests/`, `__tests__/` and `testdata/`, plus names such as `main_test.go`, `test_api.py` and `page.spec.ts`.
+2. **Docs** include prose, MDX and files under documentation directories, including examples and assets.
+3. **Config & infra** include CI and deployment directories, build files, Terraform and data formats such as JSON and YAML. Data files outside test and documentation trees can include application data.
+4. **Source** includes the remaining programming and markup files, plus SQL, Protocol Buffer, GraphQL and SVG files outside the directories above.
+
+These are whole-file estimates. Tests inside a source file stay with that file. A Python script under `.github/scripts/` counts toward Python by file type and config by purpose.
+
+### Updating language definitions
+
+The collector builds offline with Go. Only regeneration needs Ruby, with its standard YAML and JSON libraries. The first lines of `collector/languages_gen.go` identify the upstream revision. To reproduce the table from the repo root, run
+
+```sh
+cd collector
+revision=$(sed -n '2s|.*/blob/\([0-9a-f]*\)/.*|\1|p' languages_gen.go)
+file=$(mktemp)
+curl -fsSL "https://raw.githubusercontent.com/github-linguist/linguist/$revision/lib/linguist/languages.yml" -o "$file"
+ruby linguist/generate.rb "$revision" "$file"
+go test ./...
+go vet ./...
+```
+
+The [monthly workflow](../.github/workflows/linguist.yml) checks upstream on the first of each month and also supports manual runs. It regenerates the table, refreshes the license, runs tests and vet, and proposes a pull request when the lookup or license changes. It skips revision-only changes and waits for any previous proposal to be reviewed. Creating a pull request requires the repository to allow GitHub Actions to create pull requests. The workflow uses no private repo list or session data.
 
 ## Schedule
 
-The workflow runs every 4 hours (minute 17 UTC), plus at 23:53 Pacific so each day's final numbers are captured. There are two cron lines because GitHub cron is UTC and Pacific shifts with daylight saving. GitHub may start scheduled runs a few minutes late. It also runs whenever `stats/tokens.json` changes on `main`.
-
-`report-tokens` runs daily at 23:30 on the laptop, so a day's tokens appear that night, just before the 23:53 run.
+The workflow runs every 4 hours (minute 17 UTC), plus at 23:53 Pacific so each day's final numbers are captured. There are two cron lines because GitHub cron is UTC and Pacific shifts with daylight saving. GitHub may start scheduled runs a few minutes late. It also runs whenever `stats/activity.json` changes on `main`.
 
 The bot commits to `main` on every run. **Pull before you push** to this repo.
 
@@ -93,7 +119,7 @@ mkdir -p /tmp/preview && cp -r stats /tmp/preview/
 open /tmp/preview/assets/code-report.svg
 ```
 
-**Change what counts as code**: `collector/lang.go` (`langByExt`, `skipNames`, `skipDirs`, `skipSuffixes`).
+Edit `collector/lang.go` to change purpose rules or exclusions. Edit `collector/linguist/generate.rb` and regenerate the lookup to change how shared extensions are resolved.
 
 **Change the look**: `collector/render.go`. The AI logo row is `collector/logos.go`.
 
@@ -127,6 +153,4 @@ jobs:
 
 - **Fonts**: an SVG shown as an image can't load web fonts. The condensed figures use a Barlow Condensed subset inlined in the SVG; small labels use the viewer's monospace font (SF Mono / Menlo / Consolas).
 - **Theme**: one light card for both GitHub themes; it reads as a printed sheet on a dark page.
-- **Motion**: digits roll up and bars grow when the image loads, and the red dot pulses. Viewers with reduced motion get the final state at once.
-- **Late commits**: a commit pushed days after it was written appears on the day it was written (author date) in the 30-day chart, but counts toward `↑ N TODAY` on the day it reached the branch.
-- **Tokens from one machine**: only the laptop running `report-tokens` is counted.
+- **Motion** is limited to the bars. The figures are visible in static previews. The SVG respects reduced motion.

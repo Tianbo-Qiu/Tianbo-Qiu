@@ -1,7 +1,6 @@
 // Command collector reads code activity from the repos listed in
 // $CODE_STATS_REPOS and renders the profile widget to assets/code-report.svg,
-// with token totals from stats/tokens.json. It writes nothing else: every
-// number comes from git.
+// with agent activity from stats/activity.json.
 //
 // The repo list lives outside this public repo (an Actions variable in CI) and
 // is never logged, so tracking a private repo doesn't reveal its name.
@@ -18,14 +17,25 @@ import (
 	_ "time/tzdata" // day boundaries must not depend on the runner's zoneinfo
 	"unicode"
 
-	"github.com/Tianbo-Qiu/Tianbo-Qiu/collector/tokenlog"
+	"github.com/Tianbo-Qiu/Tianbo-Qiu/collector/activity"
 )
 
 func main() {
 	root := flag.String("root", "..", "profile repo root (holds collector/, stats/, assets/)")
 	tzName := flag.String("tz", "America/Los_Angeles", "timezone that defines a day")
 	nowFlag := flag.String("now", "", "override the current time (RFC3339), for testing")
+	refresh := flag.Bool("refresh-activity", false, "update local agent stats and the SVG panel without contacting GitHub")
 	flag.Parse()
+	if *refresh {
+		loc, err := time.LoadLocation("America/Los_Angeles")
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := refreshActivity(*root, time.Now().In(loc)); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 
 	loc, err := time.LoadLocation(*tzName)
 	if err != nil {
@@ -63,12 +73,12 @@ func main() {
 		data[repo] = d
 	}
 
-	tokens, err := tokenlog.Load(filepath.Join(*root, "stats", "tokens.json"))
+	days, err := activity.Load(filepath.Join(*root, "stats", "activity.json"))
 	if err != nil {
 		log.Fatal(err)
 	}
 	owner, _, _ := strings.Cut(repos[0], "/")
-	report := buildReport(data, tokens, now, loc, owner)
+	report := buildReport(data, days, now, loc, owner)
 
 	assets := filepath.Join(*root, "assets")
 	if err := os.MkdirAll(assets, 0o755); err != nil {
@@ -87,14 +97,25 @@ func collect(work, repo string, dayStart, now time.Time) (*repoData, error) {
 	if err != nil {
 		return nil, err
 	}
+	return collectAt(dir, dayStart, now)
+}
+
+func collectAt(dir string, dayStart, now time.Time) (*repoData, error) {
+	rev, err := revAt(dir, now)
+	if err != nil {
+		return nil, err
+	}
 	d := &repoData{}
-	if d.commits, err = readCommits(dir); err != nil {
+	if d.commits, err = readCommits(dir, rev); err != nil {
 		return nil, err
 	}
-	if d.langs, err = linesAt(dir, now); err != nil {
+	counts, err := countLines(dir, rev)
+	if err != nil {
 		return nil, err
 	}
-	if d.before, err = linesAt(dir, dayStart); err != nil {
+	d.langs, d.purposes = counts.langs, counts.purposes
+	// Git commit times have second precision and --before includes equality.
+	if d.before, err = linesAt(dir, dayStart.Add(-time.Second)); err != nil {
 		return nil, err
 	}
 	return d, nil
@@ -106,7 +127,8 @@ func linesAt(dir string, t time.Time) (map[string]int, error) {
 	if err != nil {
 		return nil, err
 	}
-	return countLines(dir, rev)
+	counts, err := countLines(dir, rev)
+	return counts.langs, err
 }
 
 // reposEnv names the variable holding the repos to count: owner/name entries
@@ -120,8 +142,9 @@ func parseRepoList(s string) ([]string, error) {
 		if strings.Count(r, "/") != 1 || strings.HasPrefix(r, "/") || strings.HasSuffix(r, "/") {
 			return nil, fmt.Errorf("%s: entry %d is not owner/name", reposEnv, len(repos)+1)
 		}
-		if !seen[r] {
-			seen[r] = true
+		key := strings.ToLower(r)
+		if !seen[key] {
+			seen[key] = true
 			repos = append(repos, r)
 		}
 	}
