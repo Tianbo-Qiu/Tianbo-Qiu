@@ -20,6 +20,9 @@ import (
 //go:embed fonts/barlow-condensed-semibold.woff2
 var condensedFont []byte
 
+//go:embed dog.svg
+var dogSVG string
+
 // One light card: it reads as a printed sheet on GitHub's light and dark
 // themes alike, so there is no dark variant.
 const (
@@ -76,11 +79,8 @@ func render(r *Report) string {
 	}
 
 	// Masthead. Keep the figures visible in static GitHub previews.
-	rule(left, 21, 26, 26, red)
-	for i, h := range []int{6, 11, 16} {
-		rule(left+5+6*i, 42-h, 4, h, paper)
-	}
-	w(`<text x="78" y="42" class="c head">THE DAILY CODE REPORT</text>`)
+	w(`<g transform="translate(%d 19.5) scale(.315)">%s</g>`, left, dogSVG)
+	w(`<text x="94" y="42" class="c head">THE DAILY CODE REPORT</text>`)
 	w(`<text x="420" y="39" class="h mid">NO. %03d</text>`, r.Now.YearDay())
 	w(`<text x="%d" y="39" class="h end">%s PT</text>`, right, strings.ToUpper(r.Now.Format("Mon 2 Jan 2006 · 15:04")))
 	rule(left, 60, right-left, 2, ink)
@@ -228,6 +228,7 @@ func stylesheet() string {
 	var s strings.Builder
 	fmt.Fprintf(&s, `@font-face{font-family:'Report Condensed';font-weight:600;src:url(data:font/woff2;base64,%s) format('woff2')}`,
 		base64.StdEncoding.EncodeToString(condensedFont))
+	s.WriteString(`#masthead-dog{color:` + ink + `}`)
 	s.WriteString(`text{fill:` + ink + `}`)
 	s.WriteString(`.c{font-family:'Report Condensed','Barlow Condensed','Arial Narrow',sans-serif;font-weight:600;font-variant-numeric:tabular-nums}`)
 	s.WriteString(`.h,.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}`)
