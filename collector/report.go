@@ -4,20 +4,23 @@ import (
 	"sort"
 	"time"
 
-	"github.com/Tianbo-Qiu/Tianbo-Qiu/collector/tokenlog"
+	"github.com/Tianbo-Qiu/Tianbo-Qiu/collector/activity"
 )
 
 // repoData is what the collector reads from one tracked repo.
 type repoData struct {
-	commits []commit
-	langs   map[string]int // lines of code per language now
-	before  map[string]int // the same at the start of today
+	commits  []commit
+	langs    map[string]int // lines of code per language now
+	purposes breakdown
+	before   map[string]int // the same at the start of today
 }
 
 // DayStat is one day's activity across all tracked repos.
 type DayStat struct {
 	Date     string // YYYY-MM-DD
 	Add, Del int
+	TopLang  string // file type with the most additions
+	TopAdd   int
 	Commits  int
 	Files    int // distinct counted files touched
 }
@@ -36,20 +39,19 @@ type Report struct {
 	Now   time.Time
 	Owner string // GitHub account, for the footer
 
-	Shown       DayStat          // today, or the last day with commits
-	ShownToday  bool             //
-	ShownTokens *tokenlog.Counts // tokens recorded for the shown day, if any
+	Shown      DayStat // today, or the last day with commits
+	ShownToday bool
 
 	LOC      int
 	LOCDelta int // since the start of today
 	Repos    int
 	Commits  int // all time
 
-	Days  []DayStat // the last 30 days, oldest first, ending today
-	Langs []LangRow
+	Days     []DayStat // the last 30 days, oldest first, ending today
+	Langs    []LangRow
+	Purposes breakdown
 
-	Tokens      *tokenlog.Counts // all recorded days; nil without stats/tokens.json
-	TokensSince string           // first recorded day
+	Activity activity.Counts
 }
 
 const (
@@ -57,12 +59,13 @@ const (
 	topLangs   = 3
 )
 
-func buildReport(repos map[string]*repoData, tokens *tokenlog.File, now time.Time, loc *time.Location, owner string) *Report {
+func buildReport(repos map[string]*repoData, days activity.Days, now time.Time, loc *time.Location, owner string) *Report {
 	r := &Report{Now: now, Owner: owner, Repos: len(repos)}
 
 	type acc struct {
 		DayStat
 		files map[string]bool
+		added map[string]int
 	}
 	byDay := map[string]*acc{}
 	for repo, d := range repos {
@@ -74,10 +77,17 @@ func buildReport(repos map[string]*repoData, tokens *tokenlog.File, now time.Tim
 			date := c.at.In(loc).Format(time.DateOnly)
 			a := byDay[date]
 			if a == nil {
-				a = &acc{DayStat: DayStat{Date: date}, files: map[string]bool{}}
+				a = &acc{DayStat: DayStat{Date: date}, files: map[string]bool{}, added: map[string]int{}}
 				byDay[date] = a
 			}
 			a.Add += c.add
+			for lang, count := range c.byLang {
+				a.added[lang] += count
+				n := a.added[lang]
+				if n > a.TopAdd || (n == a.TopAdd && lang < a.TopLang) {
+					a.TopAdd, a.TopLang = n, lang
+				}
+			}
 			a.Del += c.del
 			a.Commits++
 			for _, p := range c.paths {
@@ -117,6 +127,9 @@ func buildReport(repos map[string]*repoData, tokens *tokenlog.File, now time.Tim
 
 	langs := map[string]int{}
 	for _, d := range repos {
+		for i, n := range d.purposes {
+			r.Purposes[i] += n
+		}
 		for l, n := range d.langs {
 			langs[l] += n
 			r.LOC += n
@@ -128,13 +141,7 @@ func buildReport(repos map[string]*repoData, tokens *tokenlog.File, now time.Tim
 	r.LOCDelta += r.LOC
 	r.Langs = langRows(langs)
 
-	if tokens != nil && len(tokens.Days) > 0 {
-		t := tokens.Total()
-		r.Tokens, r.TokensSince = &t, tokens.Since()
-		if c, ok := tokens.Days[r.Shown.Date]; ok {
-			r.ShownTokens = &c
-		}
-	}
+	r.Activity = days.Total(today)
 	return r
 }
 

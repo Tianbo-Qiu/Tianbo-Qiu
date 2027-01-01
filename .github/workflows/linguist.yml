@@ -1,0 +1,65 @@
+name: Update Linguist definitions
+
+on:
+  schedule:
+    - cron: "27 10 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-linguist
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: collector
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: collector/go.mod
+          cache: false
+      - name: Generate the lookup from one upstream revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          revision=$(gh api repos/github-linguist/linguist/commits/main --jq .sha)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          url="https://raw.githubusercontent.com/github-linguist/linguist/$revision"
+          curl -fsSL --retry 3 "$url/lib/linguist/languages.yml" -o "$RUNNER_TEMP/languages.yml"
+          curl -fsSL --retry 3 "$url/LICENSE" -o linguist/LICENSE
+          ruby linguist/generate.rb "$revision" "$RUNNER_TEMP/languages.yml"
+      - name: Verify collector
+        run: |
+          go test -count=1 ./...
+          go vet ./...
+      - name: Propose changes for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Ignore changes to the upstream revision alone.
+          if git diff --quiet -I '^// https://github.com/github-linguist/' -- languages_gen.go linguist/LICENSE; then
+            exit 0
+          fi
+          branch="automation/linguist-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          existing=$(gh pr list --base main --json url,headRefName --jq '.[] | select(.headRefName | startswith("automation/linguist-")) | .url')
+          if [[ -n "$existing" ]]; then
+            echo "Review the pending update first at $existing"
+            exit 0
+          fi
+          git switch -c "$branch"
+          git add languages_gen.go linguist/LICENSE
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update Linguist file types"
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --base main --head "$branch" --title "Update Linguist file types" \
+            --body "Go tests and vet passed. Review file type changes before merging."

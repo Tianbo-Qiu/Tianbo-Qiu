@@ -10,7 +10,7 @@ on:
     types: [code-push]       # optional: sent from tracked repos on push
   push:
     branches: [main]
-    paths: [stats/tokens.json] # new token totals from report-tokens
+    paths: [stats/activity.json] # published agent activity snapshot
 
 permissions:
   contents: write
@@ -47,6 +47,6 @@ jobs:
             exit 0
           fi
           git commit -m "chore: update code stats"
-          # report-tokens may have pushed tokens.json meanwhile; it touches no file we write.
+          # The profile branch may have advanced during collection.
           git pull --rebase
           git push

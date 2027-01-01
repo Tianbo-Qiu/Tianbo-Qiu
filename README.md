@@ -1,1 +1,1 @@
-<img src="./assets/code-report.svg" alt="The daily code report: lines added and removed today, total lines of code, the last 30 days, languages and Claude Code tokens" width="100%">
+<img src="./assets/code-report.svg" alt="Daily code report with lines added and removed, nonblank tracked lines, 30-day activity, source, tests, documentation, configuration and infrastructure, file types, uncached input tokens, generated tokens, reasoning share, tool calls, user turns and agent time" width="100%">
