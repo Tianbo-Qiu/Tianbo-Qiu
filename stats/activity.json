@@ -1,10 +1,10 @@
 {
   "2027-01-01": {
-    "fresh_input": 286524,
-    "reasoning": 7733,
-    "other_output": 64293,
-    "tool_calls": 170,
-    "user_turns": 15,
-    "active_ms": 1940345
+    "fresh_input": 325786,
+    "reasoning": 9797,
+    "other_output": 75495,
+    "tool_calls": 226,
+    "user_turns": 21,
+    "active_ms": 2437334
   }
 }
